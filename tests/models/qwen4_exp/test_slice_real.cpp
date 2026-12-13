@@ -324,9 +324,17 @@ void qsa(Context& c, int layer, const Tensor& a, Tensor& y) {
     Device iqn(c.ckpt.bytes(p + "indexer.q_layernorm.weight")), ikn(c.ckpt.bytes(p + "indexer.k_layernorm.weight"));
     Tensor t_iqn(iqn.buffer.p, DType::BF16, {128}), t_ikn(ikn.buffer.p, DType::BF16, {128});
     const int capacity = std::max(1, T / 4 + 1);
-    Device pooled(static_cast<std::size_t>(128) * capacity * 4), tail(static_cast<std::size_t>(128) * 3 * 4),
+    const int key_pages = (capacity + ops::kQsaPooledPageBlocks - 1) / ops::kQsaPooledPageBlocks;
+    std::vector<std::int32_t> key_table(static_cast<std::size_t>(key_pages));
+    for (int i = 0; i < key_pages; ++i) key_table[i] = i;
+    Device pooled(static_cast<std::size_t>(128) * key_pages * ops::kQsaPooledPageBlocks * 4),
+        pooled_pages(key_table.size() * 4), tail(static_cast<std::size_t>(128) * 3 * 4),
         selected(static_cast<std::size_t>(512) * T * 4), counts(static_cast<std::size_t>(T) * 4);
-    Tensor t_pooled(pooled.buffer.p, DType::FP32, {128, capacity}), t_tail(tail.buffer.p, DType::FP32, {128, 3}),
+    pooled_pages.buffer.copy_from_host(key_table.data(), key_table.size() * 4);
+    const ops::QsaPooledKeys t_pooled{
+        Tensor(pooled.buffer.p, DType::FP32, {128, key_pages * ops::kQsaPooledPageBlocks}),
+        Tensor(pooled_pages.buffer.p, DType::I32, {key_pages}), capacity};
+    Tensor t_tail(tail.buffer.p, DType::FP32, {128, 3}),
         t_selected(selected.buffer.p, DType::I32, {512, T}), t_counts(counts.buffer.p, DType::I32, {T});
     const ops::QsaIndexerWeights iw{&t_iqn, &t_ikn};
     ops::qsa_indexer_append(t_index, c.positions, iw, kEps, ops::RopeYarn{}, t_pooled, t_tail, c.device.stream);

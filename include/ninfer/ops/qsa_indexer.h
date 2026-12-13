@@ -39,14 +39,29 @@ namespace ninfer::ops {
  *
  * `projection` is BF16 [640, tokens] (4 query heads of 128, then the key) for the consecutive
  * positions `first_position` .. `first_position + tokens - 1`; `first_position` is a device I32
- * word, so a call captured in a graph replays at whatever position the word holds. `pooled` is
- * FP32 [128, capacity], the sequence's pooled keys by block, sized by the caller for every
- * position it will reach (blocks at or past `capacity` are neither pooled nor selected); `tail`
+ * word, so a call captured in a graph replays at whatever position the word holds. `pooled` holds
+ * the sequence's pooled keys in pages of 16 blocks (QsaPooledKeys), sized by the caller for every
+ * position it will reach (blocks at or past its capacity are neither pooled nor selected); `tail`
  * FP32 [128, 3] the raw keys of the incomplete block before `first_position` (slot = position
  * mod 4). The oracle evaluates in FP64 from the
  * represented inputs (angles as above); pooled keys are compared as FP32, and a selection must
  * equal the oracle's up to blocks whose FP64 scores tie the 512th within 1e-5 relative.
  */
+// Blocks of a pooled-keys page: 64 positions, the paged KV's page (kPagedKVPageSize).
+inline constexpr std::int32_t kQsaPooledPageBlocks = 16;
+
+// A sequence's pooled keys, addressed through its page table: block b < capacity is row
+// pages[b / 16] * 16 + b % 16 of `keys`. `keys` is FP32 [128, rows], rows a multiple of 16 (the
+// physical pages of a store that may be shared with other sequences); `pages` is I32 with at least
+// ceil(capacity / 16) entries, each a physical page below rows / 16. Each sequence's live blocks
+// map to rows of their own; the ops read and write no other row. The table is read on the device
+// at every call, so a captured graph follows a table rewritten between replays.
+struct QsaPooledKeys {
+    Tensor keys;
+    Tensor pages;
+    std::int32_t capacity = 0;
+};
+
 struct QsaIndexerWeights {
     const Tensor* query_norm = nullptr; // BF16 or FP32 [128]
     const Tensor* key_norm   = nullptr; // BF16 or FP32 [128]
@@ -57,14 +72,14 @@ struct QsaIndexerWeights {
 // and leaves the incomplete block's raw keys in `tail`.
 void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
-                        Tensor& pooled, Tensor& tail, cudaStream_t stream);
+                        const QsaPooledKeys& pooled, Tensor& tail, cudaStream_t stream);
 
 // qsa_indexer_append without its tail: pools the blocks that complete in the call and leaves `tail`
 // as it was. A verification pools with it, and qsa_indexer_advance moves the tails over the
 // positions it keeps; the blocks that complete among those hold the values this call wrote.
 void qsa_indexer_pool(const Tensor& projection, const Tensor& first_position,
                       const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
-                      const Tensor& tail, Tensor& pooled, cudaStream_t stream);
+                      const Tensor& tail, const QsaPooledKeys& pooled, cudaStream_t stream);
 
 // One indexer of a qsa_indexer_advance call: its projection BF16 [640, tokens], the tail before the
 // call and the tail after it (FP32 [128, 3] each, the same buffer or disjoint ones). Its first
@@ -95,7 +110,7 @@ void qsa_indexer_advance(std::span<const QsaTailAdvance> indexers, const Tensor&
 // within it, with the same selections.
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
-                        const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
+                        const QsaPooledKeys& pooled, WorkspaceArena& workspace, Tensor& selected,
                         Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0);
 
 } // namespace ninfer::ops

@@ -3,6 +3,8 @@
 // mid-block, decode steps across block boundaries and a verify-width chunk; the pooled keys
 // pointwise and every selection as a set, up to near-ties of the 512th score. The decode steps
 // replay one captured CUDA graph, the position advancing only in the device word the ops read.
+// Every call addresses the pooled keys through a shuffled page table over a larger store whose
+// other rows hold NaN, and a captured selection replays after the table moved every page.
 #include "core/arena.h"
 #include "core/device_launch.h"
 #include "ninfer/ops/qsa_indexer.h"
@@ -12,7 +14,9 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <numeric>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -24,6 +28,80 @@ namespace {
 
 constexpr int kDim = 128, kHeads = 4, kProjection = 640, kTop = 512;
 constexpr float kEps = 1e-6f;
+
+// A sequence's pooled keys of `capacity` blocks in pages of 16 (ops::QsaPooledKeys): page i at
+// physical page table[i] of a store of two pages more, in a shuffled order, whose unmapped rows
+// hold NaN, so a key read or written past the table shows in the keys or the selections.
+struct PagedKeys {
+    static constexpr int kPage = ops::kQsaPooledPageBlocks;
+    int capacity, pages, physical;
+    std::vector<int> table;
+    GuardedDeviceBuffer keys, table_buffer;
+
+    PagedKeys(int blocks, std::uint32_t seed)
+        : capacity(blocks), pages((blocks + kPage - 1) / kPage), physical(pages + 2),
+          table(static_cast<std::size_t>(pages)),
+          keys(static_cast<std::size_t>(physical) * kPage * kDim * 4),
+          table_buffer(static_cast<std::size_t>(pages) * 4) {
+        shuffle(seed);
+        std::vector<float> rows(static_cast<std::size_t>(physical) * kPage * kDim,
+                                std::numeric_limits<float>::quiet_NaN());
+        for (int page : table) {
+            std::fill_n(rows.begin() + static_cast<std::ptrdiff_t>(page) * kPage * kDim,
+                        kPage * kDim, 0.0f);
+        }
+        keys.copy_from_host(rows.data(), keys.bytes());
+    }
+
+    void shuffle(std::uint32_t seed) {
+        std::vector<int> order(static_cast<std::size_t>(physical));
+        std::iota(order.begin(), order.end(), 0);
+        std::shuffle(order.begin(), order.end(), std::mt19937(seed));
+        table.assign(order.begin(), order.begin() + pages);
+        table_buffer.copy_from_host(table.data(), table_buffer.bytes());
+    }
+
+    [[nodiscard]] ops::QsaPooledKeys view() {
+        return {Tensor(keys.data(), DType::FP32, {kDim, physical * kPage}),
+                Tensor(table_buffer.data(), DType::I32, {pages}), capacity};
+    }
+
+    // Logical blocks [0, blocks) as FP32 [blocks][128], from wherever the table puts them.
+    [[nodiscard]] std::vector<float> read(int blocks) const {
+        const auto rows = from_device<float>(keys.data(), static_cast<std::size_t>(physical) * kPage * kDim);
+        std::vector<float> out(static_cast<std::size_t>(blocks) * kDim);
+        for (int b = 0; b < blocks; ++b) {
+            const std::size_t row = static_cast<std::size_t>(table[b / kPage]) * kPage + b % kPage;
+            std::copy_n(rows.begin() + static_cast<std::ptrdiff_t>(row) * kDim, kDim,
+                        out.begin() + static_cast<std::ptrdiff_t>(b) * kDim);
+        }
+        return out;
+    }
+
+    // Writes logical blocks [0, capacity) from FP32 [capacity][128] where the table puts them, and
+    // NaN everywhere else.
+    void write(const std::vector<float>& logical) {
+        std::vector<float> rows(static_cast<std::size_t>(physical) * kPage * kDim,
+                                std::numeric_limits<float>::quiet_NaN());
+        for (int b = 0; b < capacity; ++b) {
+            const std::size_t row = static_cast<std::size_t>(table[b / kPage]) * kPage + b % kPage;
+            std::copy_n(logical.begin() + static_cast<std::ptrdiff_t>(b) * kDim, kDim,
+                        rows.begin() + static_cast<std::ptrdiff_t>(row) * kDim);
+        }
+        keys.copy_from_host(rows.data(), keys.bytes());
+    }
+
+    // Moves every page to another physical page, as a store that compacts its pages would.
+    void move(std::uint32_t seed) {
+        const auto logical = read(capacity);
+        shuffle(seed);
+        write(logical);
+    }
+
+    int verify_guards(const char* label) {
+        return keys.verify_guards(label) + table_buffer.verify_guards(label);
+    }
+};
 
 std::vector<std::uint16_t> encode_bf16(const std::vector<float>& values) {
     std::vector<std::uint16_t> bits(values.size());
@@ -168,8 +246,7 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
 
     const int capacity = 700;
     GuardedDeviceBuffer d_projection(seq.projection.size() * 2), d_qn(kDim * (fp32_norm ? 4 : 2)),
-        d_kn(kDim * (fp32_norm ? 4 : 2)), d_pooled(static_cast<std::size_t>(capacity) * kDim * 4),
-        d_tail(3 * kDim * 4), d_selected(kProjection * 2 + static_cast<std::size_t>(kTop) * 64 * 4),
+        d_kn(kDim * (fp32_norm ? 4 : 2)), d_tail(3 * kDim * 4), d_selected(kProjection * 2 + static_cast<std::size_t>(kTop) * 64 * 4),
         d_counts(64 * 4);
     const auto bits = encode_bf16(seq.projection);
     d_projection.copy_from_host(bits.data(), d_projection.bytes());
@@ -178,11 +255,11 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
                         d_qn.bytes());
     d_kn.copy_from_host(fp32_norm ? static_cast<const void*>(seq.key_norm.data()) : kn.data(),
                         d_kn.bytes());
-    CUDA_CHECK(cudaMemset(d_pooled.data(), 0, d_pooled.bytes()));
+    PagedKeys d_pooled(capacity, seed);
     CUDA_CHECK(cudaMemset(d_tail.data(), 0, d_tail.bytes()));
     const auto dtype = fp32_norm ? DType::FP32 : DType::BF16;
     Tensor t_qn(d_qn.data(), dtype, {kDim}), t_kn(d_kn.data(), dtype, {kDim});
-    Tensor t_pooled(d_pooled.data(), DType::FP32, {kDim, capacity});
+    const ops::QsaPooledKeys t_pooled = d_pooled.view();
     Tensor t_tail(d_tail.data(), DType::FP32, {kDim, 3});
     GuardedDeviceBuffer d_first(4);
     const Tensor t_first(d_first.data(), DType::I32, {1});
@@ -244,14 +321,15 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
     if (decode != nullptr) CUDA_CHECK(cudaGraphExecDestroy(decode));
     CUDA_CHECK(cudaStreamDestroy(stream));
     const int complete = begin / 4;
-    const auto got = from_device<float>(d_pooled.data(), static_cast<std::size_t>(complete) * kDim);
+    const auto got = d_pooled.read(complete);
     std::vector<double> expected;
     for (int b = 0; b < complete; ++b) expected.insert(expected.end(), pooled[b].begin(), pooled[b].end());
     failures += verify_pointwise(yarn.factor > 1.0 ? "qsa pooled keys yarn" : "qsa pooled keys",
                                  std::vector<double>(got.begin(), got.end()), expected, {2e-5, 2e-5});
-    for (auto* buffer : {&d_projection, &d_qn, &d_kn, &d_pooled, &d_tail, &d_selected, &d_counts, &d_first}) {
+    for (auto* buffer : {&d_projection, &d_qn, &d_kn, &d_tail, &d_selected, &d_counts, &d_first}) {
         failures += buffer->verify_guards("qsa_indexer");
     }
+    failures += d_pooled.verify_guards("qsa_indexer pooled");
     return failures;
 }
 
@@ -271,17 +349,17 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     for (int b = 0; b < capacity; ++b) {
         std::copy_n(keys.data() + std::size_t(b) * kDim, kDim, pooled[b].begin());
     }
-    GuardedDeviceBuffer d_projection(seq.projection.size() * 2), d_qn(kDim * 2),
-        d_pooled(keys.size() * 4), d_first(4), d_selected(std::size_t(tokens) * kTop * 4),
-        d_counts(tokens * 4);
+    GuardedDeviceBuffer d_projection(seq.projection.size() * 2), d_qn(kDim * 2), d_first(4),
+        d_selected(std::size_t(tokens) * kTop * 4), d_counts(tokens * 4);
     const auto bits = encode_bf16(seq.projection), norms = encode_bf16(seq.query_norm);
     d_projection.copy_from_host(bits.data(), d_projection.bytes());
     d_qn.copy_from_host(norms.data(), d_qn.bytes());
-    d_pooled.copy_from_host(keys.data(), d_pooled.bytes());
+    PagedKeys d_pooled(capacity, 9112u + std::uint32_t(tokens));
+    d_pooled.write(keys);
     Tensor projection(d_projection.data(), DType::BF16, {kProjection, tokens});
     Tensor norm(d_qn.data(), DType::BF16, {kDim});
     Tensor positions(d_first.data(), DType::I32, {1});
-    Tensor pool(d_pooled.data(), DType::FP32, {kDim, capacity});
+    const ops::QsaPooledKeys pool = d_pooled.view();
     Tensor selected(d_selected.data(), DType::I32, {kTop, tokens});
     Tensor counts(d_counts.data(), DType::I32, {tokens});
     const ops::QsaIndexerWeights weights{&norm, nullptr};
@@ -324,6 +402,8 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
                 }
             }
             if (replay == 1) {
+                // The replay follows the table: every page moved to another physical page.
+                d_pooled.move(9113u + std::uint32_t(tokens));
                 CUDA_CHECK(cudaGraphLaunch(graph, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 const auto same = from_device<int>(d_selected.data(), std::size_t(tokens) * kTop);
@@ -351,9 +431,10 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
         CUDA_CHECK(cudaGraphExecDestroy(graph));
     }
     CUDA_CHECK(cudaStreamDestroy(stream));
-    for (auto* buffer : {&d_projection, &d_qn, &d_pooled, &d_first, &d_selected, &d_counts}) {
+    for (auto* buffer : {&d_projection, &d_qn, &d_first, &d_selected, &d_counts}) {
         failures += buffer->verify_guards("qsa selection routes");
     }
+    failures += d_pooled.verify_guards("qsa selection routes pooled");
     return failures;
 }
 
@@ -371,16 +452,16 @@ int verification_case() {
     constexpr int kIndexers = 35, kTail = 3 * kDim;
     const int capacity = seq.length / 4;
     GuardedDeviceBuffer d_projection(seq.projection.size() * 2), d_kn(kDim * 2),
-        d_pooled(std::size_t(capacity) * kDim * 4), d_tails(std::size_t(kIndexers) * kTail * 4),
+        d_tails(std::size_t(kIndexers) * kTail * 4),
         d_next(std::size_t(kTail) * 4), d_first(4), d_after(4), d_kept(4);
     const auto bits = encode_bf16(seq.projection), kn = encode_bf16(seq.key_norm);
     d_projection.copy_from_host(bits.data(), d_projection.bytes());
     d_kn.copy_from_host(kn.data(), d_kn.bytes());
-    CUDA_CHECK(cudaMemset(d_pooled.data(), 0, d_pooled.bytes()));
+    PagedKeys d_pooled(capacity, 9304u);
     CUDA_CHECK(cudaMemset(d_tails.data(), 0, d_tails.bytes()));
     CUDA_CHECK(cudaMemset(d_next.data(), 0, d_next.bytes()));
     Tensor key_norm(d_kn.data(), DType::BF16, {kDim});
-    Tensor pooled(d_pooled.data(), DType::FP32, {kDim, capacity});
+    const ops::QsaPooledKeys pooled = d_pooled.view();
     const Tensor tail(d_tails.data(), DType::FP32, {kDim, 3});
     const Tensor first(d_first.data(), DType::I32, {1}), kept(d_kept.data(), DType::I32, {1});
     const Tensor after(d_after.data(), DType::I32, {1}); // one past the first position
@@ -438,7 +519,7 @@ int verification_case() {
     }
     CUDA_CHECK(cudaStreamDestroy(stream));
     const int complete = begin / 4;
-    const auto got     = from_device<float>(d_pooled.data(), std::size_t(complete) * kDim);
+    const auto got     = d_pooled.read(complete);
     std::vector<double> expected;
     for (int b = 0; b < complete; ++b) {
         const auto row = pooled_oracle(seq, b, {});
@@ -448,9 +529,10 @@ int verification_case() {
         verify_pointwise("qsa pooled keys of verifications",
                          std::vector<double>(got.begin(), got.end()), expected, {2e-5, 2e-5});
     for (auto* buffer :
-         {&d_projection, &d_kn, &d_pooled, &d_tails, &d_next, &d_first, &d_after, &d_kept}) {
+         {&d_projection, &d_kn, &d_tails, &d_next, &d_first, &d_after, &d_kept}) {
         failures += buffer->verify_guards("qsa verification");
     }
+    failures += d_pooled.verify_guards("qsa verification pooled");
     return failures;
 }
 

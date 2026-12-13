@@ -358,6 +358,9 @@ Consequences:
 
 **1.6.3 KV and indexer cache per QSA layer:** K, V: 2 heads x 256 x 2 (K,V) = 1024 values/token (2 KiB in BF16,
 24 KiB/token over 12 layers); pooled indexer keys 128 FP32 per 4 tokens (128 B/token/layer, 1.5 KiB/token over 12).
+The executor keeps a sequence's pooled keys in pages of 16 blocks, the 64 positions of a KV page, and every indexer op
+finds block `b` through the page table that addresses the KV (`ops::QsaPooledKeys`: row `table[b / 16] * 16 + b % 16`).
+Each sequence's table is the identity over pages of its own.
 
 ### 1.7 MoE (every layer, and the MTP layer)
 
