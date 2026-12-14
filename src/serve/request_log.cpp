@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
+#include <cstdio>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -979,6 +980,15 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
                                      const GenerationOutcome& outcome) {
     Json record       = event_base(server_instance_id, timestamp, "request_done");
     record["request"] = request_json(context);
+    {
+        Json marks = Json::array();
+        for (const PromptPrefixMark& mark : context.prefix_marks) {
+            char hex[17];
+            std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(mark.hash));
+            marks.push_back(Json::array({mark.position, std::string(hex, 12)}));
+        }
+        record["prefix_marks"] = std::move(marks);
+    }
     record["result"] =
         Json{{"finish_reason", finish_reason_name(outcome.finish_reason)},
              {"prompt_tokens", outcome.prompt_tokens},
