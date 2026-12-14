@@ -33,6 +33,7 @@ struct RequestLogContext {
     ninfer::ResolvedSamplingParameters sampling;
     double acquisition_seconds = 0.0;
     ninfer::PromptPreparationStats preparation;
+    std::vector<PromptPrefixMark> prefix_marks;
 };
 
 struct RequestLogMetadata {
