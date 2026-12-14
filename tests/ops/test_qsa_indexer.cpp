@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -34,23 +36,49 @@ constexpr float kEps = 1e-6f;
 // hold NaN, so a key read or written past the table shows in the keys or the selections.
 struct PagedKeys {
     static constexpr int kPage = ops::kQsaPooledPageBlocks;
+    // Key formats: FP32, BF16, INT8 with its scale.
+    static constexpr int kFp32 = 0, kBf16 = 1, kInt8 = 2;
     int capacity, pages, physical;
+    int format;
+    bool int8;
+    std::size_t row_bytes;
     std::vector<int> table;
     GuardedDeviceBuffer keys, table_buffer;
 
-    PagedKeys(int blocks, std::uint32_t seed)
+    PagedKeys(int blocks, std::uint32_t seed, int key_format = kFp32)
         : capacity(blocks), pages((blocks + kPage - 1) / kPage), physical(pages + 2),
+          format(key_format), int8(key_format == kInt8),
+          row_bytes(key_format == kInt8   ? ops::kQsaPooledInt8Row
+                    : key_format == kBf16 ? kDim * 2
+                                          : kDim * 4),
           table(static_cast<std::size_t>(pages)),
-          keys(static_cast<std::size_t>(physical) * kPage * kDim * 4),
+          keys(static_cast<std::size_t>(physical) * kPage * row_bytes),
           table_buffer(static_cast<std::size_t>(pages) * 4) {
         shuffle(seed);
-        std::vector<float> rows(static_cast<std::size_t>(physical) * kPage * kDim,
-                                std::numeric_limits<float>::quiet_NaN());
+        auto rows = nan_rows();
         for (int page : table) {
-            std::fill_n(rows.begin() + static_cast<std::ptrdiff_t>(page) * kPage * kDim,
-                        kPage * kDim, 0.0f);
+            std::fill_n(rows.begin() + static_cast<std::ptrdiff_t>(page) * kPage * row_bytes,
+                        kPage * row_bytes, std::byte{0});
         }
         keys.copy_from_host(rows.data(), keys.bytes());
+    }
+
+    // Every row NaN: FP32 NaN values, or INT8 rows of zeros with a NaN scale.
+    [[nodiscard]] std::vector<std::byte> nan_rows() const {
+        const std::size_t rows = static_cast<std::size_t>(physical) * kPage;
+        std::vector<std::byte> out(rows * row_bytes, std::byte{0});
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        for (std::size_t r = 0; r < rows; ++r) {
+            if (int8) {
+                std::memcpy(out.data() + r * row_bytes + kDim, &nan, 4);
+            } else if (format == kBf16) {
+                const std::uint16_t bits = 0x7fc0;
+                for (int d = 0; d < kDim; ++d) std::memcpy(out.data() + r * row_bytes + 2 * d, &bits, 2);
+            } else {
+                for (int d = 0; d < kDim; ++d) std::memcpy(out.data() + r * row_bytes + 4 * d, &nan, 4);
+            }
+        }
+        return out;
     }
 
     void shuffle(std::uint32_t seed) {
@@ -62,40 +90,101 @@ struct PagedKeys {
     }
 
     [[nodiscard]] ops::QsaPooledKeys view() {
-        return {Tensor(keys.data(), DType::FP32, {kDim, physical * kPage}),
+        return {int8 ? Tensor(keys.data(), DType::I8, {ops::kQsaPooledInt8Row, physical * kPage})
+                     : Tensor(keys.data(), format == kBf16 ? DType::BF16 : DType::FP32,
+                              {kDim, physical * kPage}),
                 Tensor(table_buffer.data(), DType::I32, {pages}), capacity};
+    }
+
+    [[nodiscard]] std::size_t row_of(int block) const {
+        return static_cast<std::size_t>(table[block / kPage]) * kPage + block % kPage;
+    }
+
+    // A row's key as the ops read it: FP32, BF16 widened, or q * scale in FP32.
+    static void decode(const std::byte* row, int keys, float* out) {
+        if (keys == kFp32) {
+            std::memcpy(out, row, kDim * 4);
+            return;
+        }
+        if (keys == kBf16) {
+            for (int d = 0; d < kDim; ++d) {
+                std::uint16_t half = 0;
+                std::memcpy(&half, row + 2 * d, 2);
+                const std::uint32_t bits = std::uint32_t(half) << 16;
+                std::memcpy(out + d, &bits, 4);
+            }
+            return;
+        }
+        float scale = 0;
+        std::memcpy(&scale, row + kDim, 4);
+        for (int d = 0; d < kDim; ++d) {
+            out[d] = static_cast<float>(static_cast<signed char>(row[d])) * scale;
+        }
+    }
+
+    // The row of a key in `keys`'s format, as the pool kernel stores it.
+    static void encode(const float* key, int keys, std::byte* row) {
+        if (keys == kFp32) {
+            std::memcpy(row, key, kDim * 4);
+            return;
+        }
+        if (keys == kBf16) {
+            for (int d = 0; d < kDim; ++d) {
+                const std::uint16_t half = f32_to_bf16(key[d]);
+                std::memcpy(row + 2 * d, &half, 2);
+            }
+            return;
+        }
+        float largest = 0;
+        for (int d = 0; d < kDim; ++d) largest = std::max(largest, std::abs(key[d]));
+        const float inverse = largest > 0 ? 127.0f / largest : 0.0f;
+        for (int d = 0; d < kDim; ++d) {
+            const int q = std::clamp(static_cast<int>(std::nearbyint(key[d] * inverse)), -127, 127);
+            row[d]      = static_cast<std::byte>(static_cast<signed char>(q));
+        }
+        const float scale = largest / 127.0f;
+        std::memcpy(row + kDim, &scale, 4);
     }
 
     // Logical blocks [0, blocks) as FP32 [blocks][128], from wherever the table puts them.
     [[nodiscard]] std::vector<float> read(int blocks) const {
-        const auto rows = from_device<float>(keys.data(), static_cast<std::size_t>(physical) * kPage * kDim);
+        const auto rows = raw();
         std::vector<float> out(static_cast<std::size_t>(blocks) * kDim);
         for (int b = 0; b < blocks; ++b) {
-            const std::size_t row = static_cast<std::size_t>(table[b / kPage]) * kPage + b % kPage;
-            std::copy_n(rows.begin() + static_cast<std::ptrdiff_t>(row) * kDim, kDim,
-                        out.begin() + static_cast<std::ptrdiff_t>(b) * kDim);
+            decode(rows.data() + row_of(b) * row_bytes, format,
+                   out.data() + static_cast<std::size_t>(b) * kDim);
         }
         return out;
     }
 
-    // Writes logical blocks [0, capacity) from FP32 [capacity][128] where the table puts them, and
-    // NaN everywhere else.
+    [[nodiscard]] std::vector<std::byte> raw() const {
+        return from_device<std::byte>(keys.data(), static_cast<std::size_t>(physical) * kPage * row_bytes);
+    }
+
+    // Writes logical blocks [0, capacity) from FP32 [capacity][128] where the table puts them
+    // (INT8: quantized), and NaN everywhere else.
     void write(const std::vector<float>& logical) {
-        std::vector<float> rows(static_cast<std::size_t>(physical) * kPage * kDim,
-                                std::numeric_limits<float>::quiet_NaN());
+        auto rows = nan_rows();
         for (int b = 0; b < capacity; ++b) {
-            const std::size_t row = static_cast<std::size_t>(table[b / kPage]) * kPage + b % kPage;
-            std::copy_n(logical.begin() + static_cast<std::ptrdiff_t>(b) * kDim, kDim,
-                        rows.begin() + static_cast<std::ptrdiff_t>(row) * kDim);
+            const float* key = logical.data() + static_cast<std::size_t>(b) * kDim;
+            std::byte* row   = rows.data() + row_of(b) * row_bytes;
+            encode(key, format, row);
         }
         keys.copy_from_host(rows.data(), keys.bytes());
     }
 
     // Moves every page to another physical page, as a store that compacts its pages would.
     void move(std::uint32_t seed) {
-        const auto logical = read(capacity);
+        const auto before = raw();
+        std::vector<std::size_t> from(static_cast<std::size_t>(capacity));
+        for (int b = 0; b < capacity; ++b) from[b] = row_of(b);
         shuffle(seed);
-        write(logical);
+        auto rows = nan_rows();
+        for (int b = 0; b < capacity; ++b) {
+            std::memcpy(rows.data() + row_of(b) * row_bytes, before.data() + from[b] * row_bytes,
+                        row_bytes);
+        }
+        keys.copy_from_host(rows.data(), keys.bytes());
     }
 
     int verify_guards(const char* label) {
@@ -227,7 +316,8 @@ int check_selection(const std::string& label, const Sequence& seq, const std::ve
     return 0;
 }
 
-int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
+int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false, int format = 0) {
+    const bool stored_keys = format != 0;
     Sequence seq{2600, std::vector<float>(static_cast<std::size_t>(2600) * kProjection), std::vector<float>(kDim), std::vector<float>(kDim)};
     fill_uniform(seq.projection, seed, -2.0f, 2.0f);
     fill_uniform(seq.query_norm, seed + 1, -0.5f, 0.5f);
@@ -255,7 +345,7 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
                         d_qn.bytes());
     d_kn.copy_from_host(fp32_norm ? static_cast<const void*>(seq.key_norm.data()) : kn.data(),
                         d_kn.bytes());
-    PagedKeys d_pooled(capacity, seed);
+    PagedKeys d_pooled(capacity, seed, format);
     CUDA_CHECK(cudaMemset(d_tail.data(), 0, d_tail.bytes()));
     const auto dtype = fp32_norm ? DType::FP32 : DType::BF16;
     Tensor t_qn(d_qn.data(), dtype, {kDim}), t_kn(d_kn.data(), dtype, {kDim});
@@ -308,11 +398,23 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
         if (count <= 64) {
+            // BF16 and INT8 keys select by their stored values, the keys of every block the call
+            // sees.
+            std::vector<std::vector<double>> stored;
+            if (stored_keys) {
+                const int seen = std::min((begin + count) / 4, capacity);
+                const auto keys = d_pooled.read(seen);
+                for (int b = 0; b < seen; ++b) {
+                    stored.emplace_back(keys.begin() + std::ptrdiff_t(b) * kDim,
+                                        keys.begin() + std::ptrdiff_t(b + 1) * kDim);
+                }
+            }
             const std::byte* selected_base = static_cast<const std::byte*>(t_selected.data);
             const auto selected = from_device<int>(selected_base, static_cast<std::size_t>(kTop) * count);
             const auto counts   = from_device<int>(d_counts.data(), count);
             for (int t = 0; t < count; ++t) {
-                failures += check_selection("qsa select p=" + std::to_string(begin + t), seq, pooled, begin + t,
+                failures += check_selection("qsa select p=" + std::to_string(begin + t) +
+                                                (stored_keys ? " stored" : ""), seq, stored_keys ? stored : pooled, begin + t,
                                             selected.data() + static_cast<std::size_t>(t) * kTop, counts[t], yarn);
             }
         }
@@ -324,8 +426,28 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
     const auto got = d_pooled.read(complete);
     std::vector<double> expected;
     for (int b = 0; b < complete; ++b) expected.insert(expected.end(), pooled[b].begin(), pooled[b].end());
-    failures += verify_pointwise(yarn.factor > 1.0 ? "qsa pooled keys yarn" : "qsa pooled keys",
-                                 std::vector<double>(got.begin(), got.end()), expected, {2e-5, 2e-5});
+    if (stored_keys) {
+        // INT8: each value within half a step of its key's scale (largest magnitude / 127) of the
+        // oracle; BF16: within 2^-8 relative (half a BF16 unit, plus FP32 rounding).
+        for (int b = 0; b < complete; ++b) {
+            double largest = 0;
+            for (int d = 0; d < kDim; ++d) largest = std::max(largest, std::abs(pooled[b][d]));
+            for (int d = 0; d < kDim; ++d) {
+                const double bound = format == 2 ? largest / 254.0 * 1.001 + 2e-5
+                                                 : std::abs(pooled[b][d]) * (1.0 / 256.0) + 2e-5;
+                const double error = std::abs(got[std::size_t(b) * kDim + d] - pooled[b][d]);
+                if (!(error <= bound)) {
+                    std::cerr << "qsa stored pooled key " << b << " dim " << d << ": error " << error
+                              << " over " << bound << '\n';
+                    ++failures;
+                    break;
+                }
+            }
+        }
+    } else {
+        failures += verify_pointwise(yarn.factor > 1.0 ? "qsa pooled keys yarn" : "qsa pooled keys",
+                                     std::vector<double>(got.begin(), got.end()), expected, {2e-5, 2e-5});
+    }
     for (auto* buffer : {&d_projection, &d_qn, &d_kn, &d_tail, &d_selected, &d_counts, &d_first}) {
         failures += buffer->verify_guards("qsa_indexer");
     }
@@ -334,7 +456,7 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
 }
 
 int selection_case(int tokens, int capacity, int first, bool ties = false, const Yarn& yarn = {},
-                   int workspace_tokens = 0, std::size_t key_bytes = 0) {
+                   int workspace_tokens = 0, std::size_t key_bytes = 0, int format = 0) {
     Sequence seq{tokens, std::vector<float>(std::size_t(tokens) * kProjection),
                  std::vector<float>(kDim), std::vector<float>(kDim)};
     fill_uniform(seq.projection, 9100 + tokens, -2.0f, 2.0f);
@@ -344,17 +466,22 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     if (ties) { std::fill(seq.projection.begin(), seq.projection.end(), 0.0f); }
     std::vector<float> keys(std::size_t(capacity) * kDim);
     fill_uniform(keys, 9111, -2.0f, 2.0f);
-    // Public pooled keys are FP32 inputs to select; the oracle uses those exact values.
+    // Public pooled keys are FP32 inputs to select (INT8 ones read as q * scale); the oracle
+    // uses those exact values.
     std::vector<std::vector<double>> pooled(capacity, std::vector<double>(kDim));
     for (int b = 0; b < capacity; ++b) {
-        std::copy_n(keys.data() + std::size_t(b) * kDim, kDim, pooled[b].begin());
+        float key[kDim];
+        std::byte row[kDim * 4];
+        PagedKeys::encode(keys.data() + std::size_t(b) * kDim, format, row);
+        PagedKeys::decode(row, format, key);
+        std::copy_n(key, kDim, pooled[b].begin());
     }
     GuardedDeviceBuffer d_projection(seq.projection.size() * 2), d_qn(kDim * 2), d_first(4),
         d_selected(std::size_t(tokens) * kTop * 4), d_counts(tokens * 4);
     const auto bits = encode_bf16(seq.projection), norms = encode_bf16(seq.query_norm);
     d_projection.copy_from_host(bits.data(), d_projection.bytes());
     d_qn.copy_from_host(norms.data(), d_qn.bytes());
-    PagedKeys d_pooled(capacity, 9112u + std::uint32_t(tokens));
+    PagedKeys d_pooled(capacity, 9112u + std::uint32_t(tokens), format);
     d_pooled.write(keys);
     Tensor projection(d_projection.data(), DType::BF16, {kProjection, tokens});
     Tensor norm(d_qn.data(), DType::BF16, {kDim});
@@ -393,7 +520,8 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
             const auto sizes = from_device<int>(d_counts.data(), tokens);
             for (int t = 0; t < tokens; ++t) {
                 failures += check_selection("qsa T=" + std::to_string(tokens) +
-                    " p=" + std::to_string(position + t) + (yarn.factor > 1.0 ? " yarn" : ""),
+                    " p=" + std::to_string(position + t) + (yarn.factor > 1.0 ? " yarn" : "") +
+                    (format == 2 ? " int8" : format == 1 ? " bf16" : ""),
                     seq, pooled, position + t, got.data() + std::size_t(t) * kTop, sizes[t], yarn, t);
                 if (ties) {
                     for (int i = 0; i < sizes[t]; ++i) {
@@ -607,6 +735,19 @@ int main() {
     failures += selection_case(129, 32768, 130970, false, yarn);
     failures += selection_case(5, 147500, 589000, false, yarn);
     failures += selection_case(128, 147500, 589000, false, yarn);
+    // BF16 and INT8 pooled keys: the flow above, stored in the format, and every scoring route
+    // over them (the A100's tensor tile excepted: they take its SIMT tiles).
+    for (int format : {1, 2}) {
+        failures += run(8300u + format, {}, false, format);
+        failures += run(8310u + format, yarn, false, format);
+        for (int tokens : {1, 5, 63, 64, 80, 129, 512}) {
+            failures += selection_case(tokens, 700, 2050, false, {}, 0, 0, format);
+        }
+        failures += selection_case(2, 4300, 16784, false, {}, 0, 0, format);
+        failures += selection_case(512, 32768, 1800, false, {}, 0, 0, format);
+        failures += selection_case(257, 262145, 32700, false, {}, 0, budget, format);
+        failures += selection_case(5, 147500, 589000, false, yarn, 0, 0, format);
+    }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " qsa_indexer\n";
     return failures == 0 ? 0 : 1;
 }

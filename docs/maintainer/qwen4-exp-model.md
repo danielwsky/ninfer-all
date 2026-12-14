@@ -379,6 +379,14 @@ closure) and hold are `SnapshotBuffer`s in pinned host memory instead of device 
 takes `cudaMemcpyDefault`, so the prompt cut, a read's branches, restore and image saves cross the bus (about 62 MiB a
 snapshot for A3B with MTP, a few milliseconds). Each sequence gives its snapshot and hold's device bytes back.
 
+**Pooled-key formats (`--indexer-keys fp32|bf16|int8`):** FP32 by default (512 bytes a block). `bf16` stores each
+pooled key rounded to BF16 (256 bytes); `int8` stores 128 INT8 values and an FP32 scale (132 bytes,
+`ops::kQsaPooledInt8Row`), quantized symmetrically by the key's largest magnitude after the norm and rotation. Every
+scoring route (the scalar kernel and the SIMT tiles; the A100 tensor tile reads FP32 keys only) widens the stored key to
+FP32 as it loads it, so scores and the selection follow the stored keys. A3B's keys at 524,288 positions take 704 MiB in
+FP32, 352 MiB in BF16 and 182 MiB in INT8, and a decode step's scoring reads that share of the bytes. Context images carry
+the rows as they are, so their profile name marks the format (`-indexer16`, `-indexer8`).
+
 ### 1.7 MoE (every layer, and the MTP layer)
 
 Qwen3-Next / Qwen3.5-MoE semantics, unchanged (modeling L961-994):

@@ -479,6 +479,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         options.kv_resident_positions, options.tensor_parallel, options.expert_residency);
     executor.context_capacity = options.context_capacity;
     executor.host_snapshots   = options.host_snapshots;
+    executor.indexer_keys     = options.indexer_keys;
     executor.kv_resident_when_short = !options.tensor_parallel &&
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
@@ -1668,6 +1669,9 @@ struct Qwen4ExpCore::Impl {
                (options.context_cache.host_cache_sharing.value() ? "blocks-" : "") + id + loop +
                "-kv" +
                std::to_string(static_cast<int>(options.kv_cache)) +
+               (options.indexer_keys == IndexerKeys::Int8   ? "-indexer8"
+                : options.indexer_keys == IndexerKeys::Bf16 ? "-indexer16"
+                                                            : "") +
                (options.speculative.backend == SpeculativeBackend::DFlash2 ? "-dflash2" : "") +
                (instance.model->dspine() != nullptr
                     ? "-dspine" + instance.model->dspine()->artifact_hex() + "-ring" +

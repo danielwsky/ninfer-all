@@ -384,6 +384,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                prompt and output\n"
            "  --host-snapshots              Qwen4/Flash-Next: sequence snapshots in pinned\n"
            "                                host memory (frees device memory per sequence)\n"
+           "  --indexer-keys fp32|bf16|int8 Qwen4/Flash-Next: the indexer's pooled keys'\n"
+           "                                format (bf16 halves their device memory, int8\n"
+           "                                takes a quarter; default fp32)\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
            "                                checkpoint catalog up to 8 requests, auto past\n"
@@ -909,6 +912,19 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--host-snapshots") {
             options.host_snapshots = true;
+            continue;
+        }
+        if (arg == "--indexer-keys") {
+            const std::string value = require_value("--indexer-keys");
+            if (value == "fp32") {
+                options.indexer_keys = IndexerKeys::Fp32;
+            } else if (value == "bf16") {
+                options.indexer_keys = IndexerKeys::Bf16;
+            } else if (value == "int8") {
+                options.indexer_keys = IndexerKeys::Int8;
+            } else {
+                throw std::invalid_argument("--indexer-keys must be fp32, bf16 or int8");
+            }
             continue;
         }
         if (arg == "--context-capacity") {

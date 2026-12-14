@@ -50,9 +50,15 @@ namespace ninfer::ops {
 // Blocks of a pooled-keys page: 64 positions, the paged KV's page (kPagedKVPageSize).
 inline constexpr std::int32_t kQsaPooledPageBlocks = 16;
 
+// Bytes of a row of INT8 pooled keys: the 128 values, then their FP32 scale.
+inline constexpr std::int32_t kQsaPooledInt8Row = 132;
+
 // A sequence's pooled keys, addressed through its page table: block b < capacity is row
-// pages[b / 16] * 16 + b % 16 of `keys`. `keys` is FP32 [128, rows], rows a multiple of 16 (the
-// physical pages of a store that may be shared with other sequences); `pages` is I32 with at least
+// pages[b / 16] * 16 + b % 16 of `keys`. `keys` is FP32 [128, rows], BF16 [128, rows] (the key
+// rounded to nearest even), or I8 [132, rows] where a
+// row holds the key quantized symmetrically (q_d = round(127 K_d / max_d |K_d|), the scale
+// max_d |K_d| / 127 in its last four bytes as FP32) and is read as q_d * scale; rows a multiple
+// of 16 (the physical pages of a store that may be shared with other sequences); `pages` is I32 with at least
 // ceil(capacity / 16) entries, each a physical page below rows / 16. Each sequence's live blocks
 // map to rows of their own; the ops read and write no other row. The table is read on the device
 // at every call, so a captured graph follows a table rewritten between replays.
