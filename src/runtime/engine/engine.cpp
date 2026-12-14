@@ -720,6 +720,10 @@ public:
         if (options.host_snapshots && !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             throw std::invalid_argument("--host-snapshots requires Qwen4/Flash-Next");
         }
+        if (options.indexer_keys != IndexerKeys::Fp32 &&
+            !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--indexer-keys requires Qwen4/Flash-Next");
+        }
         if (options.vision_adaptive_video &&
             (!options.enable_vision || !runtime::is_qwen4_exp_artifact(options.artifact_path))) {
             throw std::invalid_argument(
