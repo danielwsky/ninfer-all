@@ -576,6 +576,24 @@ void GenerationService::acquire_read_media(std::span<ContentPart*> media, std::s
     }
 }
 
+std::vector<PromptPrefixMark> prompt_prefix_marks(std::span<const ninfer::TokenId> tokens) {
+    std::vector<PromptPrefixMark> marks;
+    std::uint64_t hash = 0xcbf29ce484222325ULL;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const auto value = static_cast<std::uint32_t>(tokens[i]);
+        for (int shift = 0; shift < 32; shift += 8) {
+            hash ^= (value >> shift) & 0xffU;
+            hash *= 0x100000001b3ULL;
+        }
+        const std::size_t n = i + 1;
+        if ((n <= 32768 && n % 1024 == 0) || (n > 32768 && n % 8192 == 0) ||
+            n == tokens.size()) {
+            marks.push_back({static_cast<std::uint32_t>(n), hash});
+        }
+    }
+    return marks;
+}
+
 StagedRequest GenerationService::stage_read(const BranchRead& read,
                                             ninfer::GenerationObservationOptions observation,
                                             std::function<bool()> is_cancelled,
@@ -588,6 +606,8 @@ StagedRequest GenerationService::stage_read(const BranchRead& read,
                 engine_->append_read_tokens(std::move(staged.submission.prompt), read.continuation);
             staged.prepared.prompt_tokens =
                 static_cast<int>(staged.submission.prompt.summary().prompt_tokens);
+            staged.prepared.prefix_marks =
+                prompt_prefix_marks(staged.submission.prompt.token_ids());
         } catch (const ninfer::RequestError& exception) {
             throw_request_error(exception);
         } catch (const std::out_of_range& exception) {
@@ -814,6 +834,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
             prepared.effective_thinking_budget.reset();
         }
         prepared.prompt_tokens = static_cast<int>(prompt.summary().prompt_tokens);
+        prepared.prefix_marks  = prompt_prefix_marks(prompt.token_ids());
         if (request.derive_output_budget) {
             request_options.execution.requested_output_tokens =
                 engine_->concurrent_output_budget(prompt);

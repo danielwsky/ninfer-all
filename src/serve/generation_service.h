@@ -122,6 +122,14 @@ struct HeldBranches {
 // Preparation ends by synchronously submitting the owning prompt to the Engine FIFO. The returned
 // request keeps its ingress/response lifetime reservation until the HTTP response is released and
 // is consumed exactly once by run().
+// A prompt's prefix fingerprints for the request log: the cumulative FNV-1a hash of its token ids at
+// every 1,024 tokens up to 32,768, every 8,192 past that, and at its end. Two requests whose marks
+// at a position agree started with the same tokens up to there; the prompt itself is not logged.
+struct PromptPrefixMark {
+    std::uint32_t position = 0;
+    std::uint64_t hash     = 0;
+};
+
 struct PreparedRequest {
     ninfer::GenerationHandle generation;
     ninfer::ResolvedSamplingParameters sampling;
@@ -151,7 +159,12 @@ struct PreparedRequest {
     std::shared_ptr<void> answer_now_enrollment;
     // Set by submit_branches. Without `generation`, the memo held every read.
     std::optional<HeldBranches> held_branches;
+    // The prompt's prefix fingerprints for the request log (PromptPrefixMark).
+    std::vector<PromptPrefixMark> prefix_marks;
 };
+
+// The prefix fingerprints of a prompt's token ids (PromptPrefixMark).
+std::vector<PromptPrefixMark> prompt_prefix_marks(std::span<const ninfer::TokenId> tokens);
 
 // A request prepared up to its Engine submission: its prompt is rendered and tokenized and it
 // holds ingress capacity, but the Engine has not seen it.
