@@ -495,6 +495,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.kv_resident = models::qwen4_exp::resident_positions(
         options.kv_resident_positions, options.tensor_parallel, options.expert_residency);
     executor.context_capacity = options.context_capacity;
+    executor.host_snapshots   = options.host_snapshots;
     executor.kv_resident_when_short = !options.tensor_parallel &&
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
@@ -617,9 +618,14 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                       double(m.span_bytes) / 1048576.0, groups);
         spans = line;
     }
+    char snapshot_line[64];
+    std::snprintf(snapshot_line, sizeof(snapshot_line), "%.0f MiB",
+                  double(snapshot_bytes) / 1048576.0);
+    const std::string snapshot_place =
+        options.host_snapshots ? std::string("in pinned host memory") : std::string(snapshot_line);
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                        "%s: %zu stage(s), prompt chunks of %u tokens, peer-prefill span cap %u "
-                       "chunk(s)%s, %s, n-gram table %s, state %.0f MiB, snapshots %.0f MiB, "
+                       "chunk(s)%s, %s, n-gram table %s, state %.0f MiB, snapshots %s, "
                        "workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
                        family.c_str(), model->stages().stages(),
                        instance->executor->options().prefill_chunk,
@@ -627,7 +633,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                        spans.c_str(), mlp_place.c_str(),
                        table_place.c_str(),
                        double(instance->executor->memory().state_bytes) / 1048576.0,
-                       double(snapshot_bytes) / 1048576.0,
+                       snapshot_place.c_str(),
                        double(instance->executor->memory().workspace_bytes) / 1048576.0,
                        double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
                        double(instance->executor->graph_bytes()) / 1048576.0);

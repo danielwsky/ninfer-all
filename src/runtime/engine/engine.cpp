@@ -717,6 +717,9 @@ public:
         if (options.context_capacity && !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             throw std::invalid_argument("--context-capacity requires Qwen4/Flash-Next");
         }
+        if (options.host_snapshots && !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--host-snapshots requires Qwen4/Flash-Next");
+        }
         if (options.vision_adaptive_video &&
             (!options.enable_vision || !runtime::is_qwen4_exp_artifact(options.artifact_path))) {
             throw std::invalid_argument(

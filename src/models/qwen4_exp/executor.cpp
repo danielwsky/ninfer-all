@@ -1758,8 +1758,9 @@ struct Executor::Impl {
             const auto stage = kv;
             kv = kv / pages * states * kv_physical_pages();
             // Count the FP32 Gated DeltaNet matrices in the live state, snapshot and hold
-            // (snapshot_reserve). They take 180 MiB for one A3B sequence. Without them the
-            // 1,024-token chunk left 63 MiB for 123 MiB of snapshots on a 24 GiB RTX 3090.
+            // (snapshot_reserve; the live state alone with host_snapshots). They take 180 MiB for
+            // one A3B sequence. Without them the 1,024-token chunk left 63 MiB for 123 MiB of
+            // snapshots on a 24 GiB RTX 3090.
             // A small explicit chunk reduces the score workspace but still needs this pool
             // planned before the text and streamed Vision workspaces are allocated.
             constexpr auto small_pool = kDefaultKvResidentPositions / 2;
@@ -1770,7 +1771,9 @@ struct Executor::Impl {
                                    sizeof(float);
             // Budget a second stage for the text activations and scratch.
             const bool tight = verify_width > 0 && kv > free &&
-                               keys + 2 * stage + pool + 3 * recurrent + kResidentHeadroom > free;
+                               keys + 2 * stage + pool +
+                                       (options.host_snapshots ? 1 : 3) * recurrent +
+                                       kResidentHeadroom > free;
             const bool short_of_memory = tight || (verify_width > 0 && 2 * indexer > free);
             fit_pool = true;
             if (short_of_memory) {
@@ -9548,9 +9551,9 @@ struct Executor::Impl {
             RankBinding bind(device, model.head_rank());
             const cudaStream_t stream = ranks[model.head_rank()].stream;
             CUDA_CHECK(cudaMemcpyAsync(at.mtp[0].p, sequence.mtp.tail.p, at.mtp[0].bytes,
-                                       cudaMemcpyDeviceToDevice, stream));
+                                       cudaMemcpyDefault, stream));
             CUDA_CHECK(cudaMemcpyAsync(at.mtp[1].p, sequence.mtp_pending.p, at.mtp[1].bytes,
-                                       cudaMemcpyDeviceToDevice, stream));
+                                       cudaMemcpyDefault, stream));
         }
         synchronize_ranks();
         at.position          = position + prompt;
@@ -9575,7 +9578,7 @@ struct Executor::Impl {
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (!which[k] || regions[k].first == nullptr || kept[k].bytes == 0) { continue; }
             CUDA_CHECK(cudaMemcpyAsync(kept[k].p, regions[k].first, kept[k].bytes,
-                                       cudaMemcpyDeviceToDevice, rank.stream));
+                                       cudaMemcpyDefault, rank.stream));
         }
     }
 
@@ -9587,7 +9590,7 @@ struct Executor::Impl {
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (!which[k] || regions[k].first == nullptr || kept[k].bytes == 0) { continue; }
             CUDA_CHECK(cudaMemcpyAsync(regions[k].first, kept[k].p, kept[k].bytes,
-                                       cudaMemcpyDeviceToDevice, rank.stream));
+                                       cudaMemcpyDefault, rank.stream));
         }
     }
 
@@ -11806,8 +11809,8 @@ struct Executor::Impl {
                               RankBinding bind(device, r);
                               SequenceSnapshot::Layer layer;
                               for (const auto& [data, bytes] : recurrent_regions(state)) {
-                                  layer.buffers.push_back(data != nullptr ? DeviceBuffer(bytes)
-                                                                          : DeviceBuffer());
+                                  layer.buffers.push_back(
+                                      snapshot_buffer(data != nullptr ? bytes : 0));
                               }
                               out.layers.push_back(std::move(layer));
                           });
@@ -11815,19 +11818,37 @@ struct Executor::Impl {
         }
         if (mtp && out.mtp.empty()) {
             RankBinding bind(device, model.head_rank());
-            out.mtp.emplace_back(sequence.mtp.tail.bytes);
-            out.mtp.emplace_back(sequence.mtp_pending.bytes);
+            out.mtp.push_back(snapshot_buffer(sequence.mtp.tail.bytes));
+            out.mtp.push_back(snapshot_buffer(sequence.mtp_pending.bytes));
         }
         if (drafter && out.ring.bytes == 0) {
             RankBinding bind(device, model.head_rank());
             const auto lane = ring->slot_view(0);
-            out.ring = DeviceBuffer((lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers);
+            out.ring = snapshot_buffer((lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers);
         }
     }
 
-    // What size_snapshot gives a snapshot of sequence 0, by rank.
+    // A snapshot's buffer of `bytes` (none for 0): device memory on the bound device, or pinned
+    // host memory with host_snapshots.
+    [[nodiscard]] SnapshotBuffer snapshot_buffer(std::size_t bytes) const {
+        SnapshotBuffer out;
+        out.bytes = bytes;
+        if (bytes == 0) { return out; }
+        if (options.host_snapshots) {
+            out.host = std::make_unique<PinnedHostBuffer>(bytes);
+            out.p    = out.host->data();
+        } else {
+            out.device = DeviceBuffer(bytes);
+            out.p      = out.device.p;
+        }
+        return out;
+    }
+
+    // What size_snapshot gives a snapshot of sequence 0 in device memory, by rank (nothing with
+    // host_snapshots).
     std::vector<std::uint64_t> snapshot_bytes() {
         std::vector<std::uint64_t> bytes(device.size(), 0);
+        if (options.host_snapshots) { return bytes; }
         const SequenceState& sequence = sequences.at(0);
         for (std::size_t i = 0; i < layers.size(); ++i) {
             each_part(sequence, i, [&](std::size_t r, const LayerPlan&, const LayerState& state) {
@@ -12183,7 +12204,7 @@ struct Executor::Impl {
         for (std::size_t k = 0; k < regions.size(); ++k) {
             if (regions[k].first == nullptr || kept.buffers[k].bytes == 0) { continue; }
             CUDA_CHECK(cudaMemcpyAsync(kept.buffers[k].p, regions[k].first, kept.buffers[k].bytes,
-                                       cudaMemcpyDeviceToDevice, stream));
+                                       cudaMemcpyDefault, stream));
         }
     }
 
@@ -12193,12 +12214,12 @@ struct Executor::Impl {
         if (!mtp || snapshot.mtp.size() != 2) { return; }
         RankBinding bind(device, model.head_rank());
         const cudaStream_t stream = ranks[model.head_rank()].stream;
-        const std::array<std::pair<void*, DeviceBuffer*>, 2> pairs{
+        const std::array<std::pair<void*, SnapshotBuffer*>, 2> pairs{
             {{sequence.mtp.tail.p, &snapshot.mtp[0]}, {sequence.mtp_pending.p, &snapshot.mtp[1]}}};
         for (const auto& [live, kept] : pairs) {
             if (live == nullptr || kept->bytes == 0) { continue; }
             CUDA_CHECK(cudaMemcpyAsync(save ? kept->p : live, save ? live : kept->p, kept->bytes,
-                                       cudaMemcpyDeviceToDevice, stream));
+                                       cudaMemcpyDefault, stream));
         }
     }
 
@@ -12219,7 +12240,7 @@ struct Executor::Impl {
             }};
             for (const auto& [live, bytes] : planes) {
                 CUDA_CHECK(cudaMemcpyAsync(save ? kept : live, save ? live : kept, bytes,
-                                           cudaMemcpyDeviceToDevice, stream));
+                                           cudaMemcpyDefault, stream));
                 kept += bytes;
             }
         }
@@ -12230,10 +12251,10 @@ struct Executor::Impl {
     // a sequence only writes positions at or past its own. The MTP block's tail and kept stack
     // go with them.
     void copy_state(SequenceState& sequence, SequenceSnapshot& snapshot, bool save) {
-        const auto copy = [&](void* live, DeviceBuffer& kept, cudaStream_t stream) {
+        const auto copy = [&](void* live, SnapshotBuffer& kept, cudaStream_t stream) {
             if (live == nullptr || kept.bytes == 0) { return; }
             CUDA_CHECK(cudaMemcpyAsync(save ? kept.p : live, save ? live : kept.p, kept.bytes,
-                                       cudaMemcpyDeviceToDevice, stream));
+                                       cudaMemcpyDefault, stream));
         };
         std::size_t kept = 0;
         for (std::size_t i = 0; i < layers.size(); ++i) {

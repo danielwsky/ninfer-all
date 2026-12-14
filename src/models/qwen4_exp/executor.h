@@ -20,6 +20,7 @@
 
 #include "core/device.h"
 #include "core/device_buffer.h"
+#include "core/pinned_memory.h"
 #include "core/tensor.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
@@ -107,6 +108,11 @@ struct ExecutorOptions {
     // what one decode or verification call reads), the ones the indexer selected most recently.
     // A prompt chunk reads one layer's KV from a staging copy on the device.
     std::uint32_t kv_resident = 0;
+    // Snapshots (SequenceSnapshot: the recurrent state a prompt's turn closure, a hold or a read's
+    // branches keep) in pinned host memory instead of device memory: each sequence's snapshot and
+    // hold give their device bytes back (about 120 MiB a sequence for A3B with MTP), and a
+    // snapshot or a restore crosses the bus (a few milliseconds).
+    bool host_snapshots = false;
     // With kv_resident 0 on one device (--kv-resident auto with device experts): every position's
     // KV stays on the device when, once everything else is allocated, it leaves room for the
     // sequences' snapshots and 320 MiB; else the layers stream, each keeping as many positions'
@@ -221,15 +227,25 @@ struct ExecutorMemory {
 // of earlier positions are not copied, since a sequence only writes positions at or past its own.
 // Device buffers on each layer's device, sized at the first snapshot (or by size_snapshot) and
 // reused after.
+// One state region's copy in a snapshot: device memory, or pinned host memory with
+// ExecutorOptions::host_snapshots. `p` and `bytes` address it either way (copies to and from it
+// take cudaMemcpyDefault).
+struct SnapshotBuffer {
+    DeviceBuffer device;
+    std::unique_ptr<PinnedHostBuffer> host;
+    void* p           = nullptr;
+    std::size_t bytes = 0;
+};
+
 struct SequenceSnapshot {
     struct Layer {
-        std::vector<DeviceBuffer> buffers; // ssm, conv, tail, history; empty where absent
+        std::vector<SnapshotBuffer> buffers; // ssm, conv, tail, history; empty where absent
     };
     std::vector<Layer> layers;
     // The MTP block: its indexer tail and the stack its next cell starts from.
-    std::vector<DeviceBuffer> mtp;
+    std::vector<SnapshotBuffer> mtp;
     // The DFlash2 drafter: the sequence's context ring lane (every layer's K, then its V).
-    DeviceBuffer ring;
+    SnapshotBuffer ring;
     bool drafter_follows   = false;
     // The state was computed without the loop adapter's LoopCD-Hidden (Executor::set_loop_cd);
     // restore() sets the sequence so again.
