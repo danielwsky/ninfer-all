@@ -724,6 +724,10 @@ public:
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
             throw std::invalid_argument("--indexer-keys requires Qwen4/Flash-Next");
         }
+        if (options.kv_resident_shared &&
+            !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--kv-resident-shared requires Qwen4/Flash-Next");
+        }
         if (options.vision_adaptive_video &&
             (!options.enable_vision || !runtime::is_qwen4_exp_artifact(options.artifact_path))) {
             throw std::invalid_argument(

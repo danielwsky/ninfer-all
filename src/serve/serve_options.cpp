@@ -396,6 +396,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --indexer-keys fp32|bf16|int8 Qwen4/Flash-Next: the indexer's pooled keys'\n"
            "                                format (bf16 halves their device memory, int8\n"
            "                                takes a quarter; default fp32)\n"
+           "  --kv-resident-shared          Qwen4/Flash-Next, streamed KV: the --kv-resident\n"
+           "                                blocks form one pool per layer that all requests\n"
+           "                                share (default: one pool per request)\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
            "                                checkpoint catalog up to 8 requests, auto past\n"
@@ -928,6 +931,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--host-snapshots") {
             options.host_snapshots = true;
+            continue;
+        }
+        if (arg == "--kv-resident-shared") {
+            options.kv_resident_shared = true;
             continue;
         }
         if (arg == "--indexer-keys") {
