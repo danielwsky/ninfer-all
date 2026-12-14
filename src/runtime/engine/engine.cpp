@@ -714,6 +714,9 @@ public:
         if (options.kv_page_budget_mib && !runtime::is_inkling2_artifact(options.artifact_path)) {
             throw std::invalid_argument("--kv-page-budget requires Inkling 2");
         }
+        if (options.context_capacity && !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+            throw std::invalid_argument("--context-capacity requires Qwen4/Flash-Next");
+        }
         if (options.vision_adaptive_video &&
             (!options.enable_vision || !runtime::is_qwen4_exp_artifact(options.artifact_path))) {
             throw std::invalid_argument(

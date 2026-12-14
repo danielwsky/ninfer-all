@@ -615,6 +615,12 @@ struct EngineOptions {
     NgramTableOptions ngram_table;
     // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
     std::uint32_t kv_page_budget_mib = 0;
+    // Qwen3.8-Flash-Next only: positions of sparse-attention KV that every sequence shares, in
+    // pages of 64 (rounded down), at least max_context and below max_context for every sequence.
+    // A request holds the pages of its prompt, output and drafts while it runs, and waits in the
+    // queue while they are not free; an idle sequence's cached state gives its pages back to the
+    // store when another needs them. Zero gives each sequence max_context positions of its own.
+    std::uint32_t context_capacity = 0;
     // Qwen3.8-Flash-Next only: positions of each sparse-attention layer's KV a sequence keeps in
     // device memory. A longer context streams those layers: their KV lives in pinned host memory
     // and the device keeps the blocks the indexer selected most recently, which leaves the rest

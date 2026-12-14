@@ -10,6 +10,7 @@
 #include "core/file_read_error.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
+#include "core/paged_kv_page.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -493,6 +494,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // positions with the MTP block, which keeping them resident does not fit).
     executor.kv_resident = models::qwen4_exp::resident_positions(
         options.kv_resident_positions, options.tensor_parallel, options.expert_residency);
+    executor.context_capacity = options.context_capacity;
     executor.kv_resident_when_short = !options.tensor_parallel &&
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
@@ -1847,6 +1849,9 @@ struct Qwen4ExpCore::Impl {
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<MediaMark>& media) {
+        if (instance.executor->shared_context()) {
+            hold_context(s, static_cast<std::uint32_t>(tokens.size()));
+        }
         if (!restore_stored(s, tokens, media)) { return false; }
         Slot& slot = slots[s];
         forget(slot);
@@ -1856,11 +1861,70 @@ struct Qwen4ExpCore::Impl {
         return true;
     }
 
-    // Sequence `s` holds nothing.
+    // Sequence `s` holds nothing, nor context pages of a shared store.
     void clear_session(std::uint32_t s) {
-        instance.executor->reset(s);
+        instance.executor->release_context(s);
         if (store.enabled()) { lineages[s] = {}; }
         forget(slots[s]);
+    }
+
+    // The positions of a shared context store (--context-capacity) the request holds while it
+    // runs: its prompt, its output and a speculative round past them (a read's branches, up to
+    // max_context).
+    [[nodiscard]] std::uint32_t context_grant(const Request& r) const {
+        const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        if (r.branches || prompt_n >= max_context) { return max_context; }
+        const std::uint64_t output = effective_output_capacity(
+            r.options.execution.requested_output_tokens, max_context, prompt_n);
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            max_context, std::uint64_t(prompt_n) + output + verify_drafts + 2));
+    }
+
+    [[nodiscard]] static std::uint32_t context_pages_of(std::uint32_t tokens) {
+        return (tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
+    }
+
+    // Whether sequence `s` can hold the request's pages with the free ones and those the idle
+    // sequences would give back (hold_context); a page an idle sequence shares with a busy one
+    // stays, so this can promise more than hold_context finds. Always true without a shared
+    // store.
+    [[nodiscard]] bool context_fits(const Request& r, std::uint32_t s) const {
+        const auto& executor = *instance.executor;
+        if (!executor.shared_context()) { return true; }
+        const std::uint64_t want = context_pages_of(context_grant(r));
+        const std::uint64_t held = executor.held_pages(s);
+        if (want <= held) { return true; }
+        std::uint64_t room = executor.free_context_pages();
+        for (std::uint32_t t = 0; t < slots.size(); ++t) {
+            if (t != s && !slots[t].request) { room += executor.held_pages(t); }
+        }
+        return want - held <= room;
+    }
+
+    // Gives sequence `s` the pages of its first `tokens` positions in the shared context store,
+    // taking them from idle sequences, the least recently used first: what each holds goes to the
+    // prefix store before its pages do.
+    void hold_context(std::uint32_t s, std::uint32_t tokens) {
+        auto& executor = *instance.executor;
+        while (!executor.reserve_context(s, tokens)) {
+            std::optional<std::uint32_t> victim;
+            for (std::uint32_t t = 0; t < slots.size(); ++t) {
+                if (t == s || slots[t].request || executor.held_pages(t) == 0) { continue; }
+                if (!victim || slots[t].last_used < slots[*victim].last_used) { victim = t; }
+            }
+            if (!victim) {
+                throw RequestError(RequestErrorKind::Overloaded,
+                                   "the shared context store has no free pages");
+            }
+            if (reuse_prefixes) { retire(*victim); }
+            clear_session(*victim);
+        }
+    }
+
+    // After a restore during request `r`: a rewind into pages it shared on a full store may have
+    // given some up, which it holds again before its next pass.
+    void refill(const Request& r) {
+        if (instance.executor->shared_context()) { hold_context(r.slot, context_grant(r)); }
     }
 
     // Moves queued requests into free sequences, oldest first: each into the free sequence whose
@@ -1888,6 +1952,12 @@ struct Qwen4ExpCore::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                // With a shared context store the oldest request waits for its pages, which the
+                // running requests give back as they finish, until its deadline.
+                if (!context_fits(*pending.front(), *best) &&
+                    Clock::now() <= pending.front()->deadline) {
+                    return moved;
+                }
                 request = std::move(pending.front());
                 pending.pop_front();
                 moved = true;
@@ -1930,6 +2000,7 @@ struct Qwen4ExpCore::Impl {
                                "prepared prompt exceeds Engine max_context");
         }
         r.admitted = Clock::now();
+        if (executor.shared_context()) { hold_context(s, context_grant(r)); }
         // Resume from the sequence's live state when the prompt continues it, else from the
         // snapshot at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
@@ -1987,6 +2058,7 @@ struct Qwen4ExpCore::Impl {
             // The snapshot's prefix is about to be overwritten.
             forget(slot);
         }
+        refill(r);
         executor.set_loop_cd(s, !r.loop_cd_off);
         executor.mention(r.prompt_tokens);
         slot.request     = request;
@@ -2550,6 +2622,7 @@ struct Qwen4ExpCore::Impl {
                 const std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path         = store.images()[image].path;
                 if (restore_stored(r.slot, tokens, media)) {
+                    refill(r);
                     forget(slot);
                     slot.fed     = tokens;
                     slot.media   = media;
@@ -2870,6 +2943,7 @@ struct Qwen4ExpCore::Impl {
                 }
                 if (!shared) {
                     executor.restore(r.slot, slot.snapshot);
+                    refill(r);
                     slot.fed   = slot.anchor;
                     slot.media = slot.anchor_media;
                 }
@@ -3219,6 +3293,7 @@ struct Qwen4ExpCore::Impl {
                 throw std::logic_error("Qwen4-family core kept no state at a banned word's hold");
             }
             executor.restore(r.slot, slot.hold);
+            refill(r);
             r.position -= static_cast<std::uint32_t>(slot.fed.size() - back_to);
             slot.fed.resize(back_to);
         }
@@ -3254,6 +3329,7 @@ struct Qwen4ExpCore::Impl {
         Slot& slot    = slots[r.slot];
         if (slot.hold_tokens == 0 || slot.hold_tokens > slot.fed.size()) { return; }
         instance.executor->restore(r.slot, slot.hold);
+        refill(r);
         slot.fed.resize(slot.hold_tokens);
         slot.hold_tokens = 0;
     }
@@ -4113,6 +4189,7 @@ struct Qwen4ExpCore::Impl {
         }
         // Logits for position p predict token p + 1; the executor keeps at most 512 logit rows.
         const std::uint32_t chunk = std::min<std::uint32_t>(executor.options().prefill_chunk, 512);
+        if (executor.shared_context()) { hold_context(0, n); }
         executor.reset(0);
         if (store.enabled()) { lineages[0] = {}; }
         // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
@@ -4569,7 +4646,9 @@ MemorySummary Qwen4ExpCore::memory_summary() const {
     MemorySummary out;
     out.device                    = devices.front().device;
     out.max_context               = impl_->max_context;
-    out.kv_capacity               = device_kv_capacity(*impl_);
+    out.kv_capacity = impl_->instance.executor->shared_context()
+                          ? impl_->instance.executor->context_pages() * std::uint32_t(kPagedKVPageSize)
+                          : device_kv_capacity(*impl_);
     out.kv_cache                      = impl_->instance.executor->options().kv_cache;
     out.host_kv_capacity_bytes        = impl_->store.host_budget();
     out.host_cache_refused_bytes      = impl_->host_refused;
