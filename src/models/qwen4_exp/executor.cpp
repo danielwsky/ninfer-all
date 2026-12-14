@@ -838,6 +838,10 @@ struct LayerState {
     // A streamed layer (ExecutorOptions::kv_resident): `kv` lives in host memory and the device
     // keeps a pool of 4-position pages of the same planes, with its residency map.
     std::array<DeviceBuffer, 4> pool;
+    // The pool's planes: `pool`, or with a shared pool (kv_resident_shared) the first sequence's.
+    std::array<void*, 4> pool_at{};
+    // The map: with a shared pool the first sequence's memory holds the slots' words and its own
+    // table, every other sequence's only its table.
     DeviceBuffer map_memory;
     ops::KvStreamMap map;
     DeviceBuffer history; // PLE
@@ -1739,8 +1743,9 @@ struct Executor::Impl {
             // A small explicit chunk reduces the score workspace but still needs this pool
             // planned before the text and streamed Vision workspaces are allocated.
             constexpr auto small_pool = kDefaultKvResidentPositions / 2;
-            const auto pool =
-                page * states * options.sequences * (small_pool / kPagedKVPageSize);
+            const auto pool = page * states *
+                              (options.kv_resident_shared ? 1 : options.sequences) *
+                              (small_pool / kPagedKVPageSize);
             const auto recurrent = gdn_layers * options.sequences * config.linear_num_value_heads *
                                    config.linear_key_head_dim * config.linear_value_head_dim *
                                    sizeof(float);
@@ -1857,6 +1862,7 @@ struct Executor::Impl {
         require_wide_route();
         memory.streamed_kv       = stream_slots != 0;
         memory.kv_pool_positions = stream_slots * ops::kKvStreamPageTokens;
+        memory.kv_pool_shared    = shared_pool();
         memory.context_pages     = store_pages;
         for (const auto& rank : memory.ranks) {
             memory.state_bytes += rank.state_bytes;
@@ -3714,14 +3720,16 @@ struct Executor::Impl {
                                                        std::uint32_t) {
             owners.push_back(&state);
         });
-        for (SequenceState& sequence : sequences) {
+        for (std::size_t s = 0; s < sequences.size(); ++s) {
             std::size_t k = 0;
-            each_attention_state_of(sequence, [&](LayerState& state, std::size_t rank,
-                                                  std::uint32_t heads) {
+            each_attention_state_of(sequences[s], [&](LayerState& state, std::size_t rank,
+                                                      std::uint32_t heads) {
                 RankBinding bind(device, rank);
                 const LayerState* owner = owners[k++];
                 allocate_attention_kv(state, rank, heads,
-                                      store_pages != 0 && owner != &state ? owner : nullptr);
+                                      store_pages != 0 && owner != &state ? owner : nullptr,
+                                      shared_pool() ? owner : nullptr,
+                                      static_cast<std::int32_t>(s));
             });
         }
         for (SequenceState& sequence : sequences) { forget_streamed_kv(sequence); }
@@ -3741,16 +3749,21 @@ struct Executor::Impl {
         const auto planes = kv_planes();
         // A slot's bytes in every state's pool planes and map (five words a slot), and what the
         // states take beside them: each map at one slot, each buffer's rounding.
+        // With a shared pool the first sequence's states hold every slot.
+        const bool shared = options.kv_resident_shared && sequences.size() > 1;
         std::uint64_t slot = 0, fixed = 0;
-        each_attention_state([&](LayerState&, std::size_t, std::uint32_t heads) {
-            for (std::size_t i = 0; i < planes.size(); ++i) {
-                if (planes[i].first == 0) { continue; }
-                slot += kv_plane_bytes(i, ops::kKvStreamPageTokens, 1, heads);
-                fixed += kGranule;
-            }
-            slot += 5 * sizeof(std::int32_t);
-            fixed += ops::kv_stream_map_bytes(blocks, 1) + kGranule;
-        });
+        for (SequenceState& sequence : sequences) {
+            const bool holder = !shared || &sequence == &sequences.front();
+            each_attention_state_of(sequence, [&](LayerState&, std::size_t, std::uint32_t heads) {
+                for (std::size_t i = 0; holder && i < planes.size(); ++i) {
+                    if (planes[i].first == 0) { continue; }
+                    slot += kv_plane_bytes(i, ops::kKvStreamPageTokens, 1, heads);
+                    fixed += kGranule;
+                }
+                if (holder) { slot += 5 * sizeof(std::int32_t); }
+                fixed += ops::kv_stream_map_bytes(blocks, 1) + kGranule;
+            });
+        }
         if (!ranks[0].media_workspace) {
             for (std::size_t i = 0; i < planes.size(); ++i) {
                 if (planes[i].first == 0) { continue; }
@@ -3786,8 +3799,11 @@ struct Executor::Impl {
     // and map on the device.
     // With a shared context store every sequence after the first takes its `owner`'s planes and
     // keeps a streamed layer's pool and map of its own.
+    // With a shared pool (shared_pool()) `pool_owner` is the first sequence's state of the layer,
+    // which holds the pool and the slots' words, and `index` the sequence's owner index.
     void allocate_attention_kv(LayerState& state, std::size_t rank, std::uint32_t heads,
-                               const LayerState* owner = nullptr) {
+                               const LayerState* owner = nullptr,
+                               const LayerState* pool_owner = nullptr, std::int32_t index = 0) {
         std::uint64_t device_kv = 0, bytes = 0;
         const auto planes       = kv_planes();
         const std::uint32_t own = store_pages != 0 ? store_pages + 1 : pages;
@@ -3807,9 +3823,12 @@ struct Executor::Impl {
                 plane.p      = plane.device.p;
                 device_kv += plane.bytes;
             }
-            if (stream_slots != 0) {
+            if (stream_slots != 0 && pool_owner != nullptr && pool_owner != &state) {
+                state.pool_at[i] = pool_owner->pool_at[i];
+            } else if (stream_slots != 0) {
                 state.pool[i] = DeviceBuffer(kv_plane_bytes(i, ops::kKvStreamPageTokens,
                                                             stream_slots, heads));
+                state.pool_at[i] = state.pool[i].p;
                 device_kv += state.pool[i].bytes;
             }
         }
@@ -3817,8 +3836,27 @@ struct Executor::Impl {
             const auto blocks = static_cast<std::int32_t>(
                 std::uint64_t(pages) * (kPagedKVPageSize / ops::kKvStreamPageTokens));
             const auto slots  = static_cast<std::int32_t>(stream_slots);
-            state.map_memory  = DeviceBuffer(ops::kv_stream_map_bytes(blocks, slots));
-            state.map         = ops::kv_stream_map(state.map_memory.p, blocks, slots);
+            if (pool_owner == nullptr) {
+                state.map_memory = DeviceBuffer(ops::kv_stream_map_bytes(blocks, slots));
+                state.map        = ops::kv_stream_map(state.map_memory.p, blocks, slots);
+            } else {
+                const auto owners = static_cast<std::int32_t>(sequences.size());
+                const auto table  = ops::kv_stream_table_bytes(blocks);
+                ops::KvStreamMap shared;
+                if (pool_owner == &state) {
+                    state.map_memory =
+                        DeviceBuffer(table + ops::kv_stream_shared_bytes(blocks, slots, owners));
+                    shared = ops::kv_stream_shared_map(
+                        static_cast<std::byte*>(state.map_memory.p) + table, blocks, slots, owners);
+                    // Every slot free and the counters zero once; each owner's reset
+                    // (forget_streamed_kv) then clears its table.
+                    ops::kv_stream_reset_shared(shared, ranks[rank].stream);
+                } else {
+                    state.map_memory = DeviceBuffer(table);
+                    shared           = pool_owner->map;
+                }
+                state.map = ops::kv_stream_owner_map(shared, state.map_memory.p, index);
+            }
             bytes += state.map_memory.bytes;
         }
         memory.ranks[rank].state_bytes += device_kv + bytes;
@@ -5041,6 +5079,11 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(state.keys) + page * first, 0,
                                        page * count, stream));
         }
+    }
+
+    // Whether the streamed layers' pools are shared by the sequences (kv_resident_shared).
+    [[nodiscard]] bool shared_pool() const noexcept {
+        return stream_slots != 0 && options.kv_resident_shared && sequences.size() > 1;
     }
 
     // A sequence's streamed layers: every block leaves their pools, and no rank's staging copy
@@ -6303,7 +6346,7 @@ struct Executor::Impl {
             PagedKVLayerView read = cache;
             if (streamed) {
                 if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
-                read = kv_view([&](std::size_t i) { return state.pool[i].p; },
+                read = kv_view([&](std::size_t i) { return state.pool_at[i]; },
                                ops::kKvStreamPageTokens, static_cast<std::int32_t>(stream_slots),
                                state.map.table, state.map.blocks);
             }
@@ -6372,7 +6415,7 @@ struct Executor::Impl {
         PagedKVLayerView read = cache;
         if (pooled_read) {
             if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
-            read = kv_view([&](std::size_t i) { return state.pool[i].p; }, ops::kKvStreamPageTokens,
+            read = kv_view([&](std::size_t i) { return state.pool_at[i]; }, ops::kKvStreamPageTokens,
                            static_cast<std::int32_t>(stream_slots), state.map.table,
                            state.map.blocks, nk);
         } else if (streamed) {

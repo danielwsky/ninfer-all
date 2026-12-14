@@ -480,6 +480,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.context_capacity = options.context_capacity;
     executor.host_snapshots   = options.host_snapshots;
     executor.indexer_keys     = options.indexer_keys;
+    executor.kv_resident_shared = options.kv_resident_shared;
     executor.kv_resident_when_short = !options.tensor_parallel &&
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
@@ -684,9 +685,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (const auto memory = instance->executor->memory(); memory.streamed_kv) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: sparse-attention KV in pinned host memory (%.0f MiB), %.0f MiB "
-                           "of its blocks on the device (%u positions a layer)",
+                           "of its blocks on the device (%u positions a layer%s)",
                            family.c_str(), double(memory.host_kv_bytes) / 1048576.0,
-                           double(memory.kv_bytes) / 1048576.0, memory.kv_pool_positions);
+                           double(memory.kv_bytes) / 1048576.0, memory.kv_pool_positions,
+                           memory.kv_pool_shared ? ", shared by the sequences" : "");
     }
     if (const std::string cpu = instance->executor->expert_cpu_description(); !cpu.empty()) {
         const std::string share =

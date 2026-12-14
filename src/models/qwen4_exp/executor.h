@@ -115,6 +115,10 @@ struct ExecutorOptions {
     // memory and of the bytes a query's scoring reads. The selection follows the stored keys, so
     // it can differ from FP32's near ties.
     IndexerKeys indexer_keys = IndexerKeys::Fp32;
+    // A streamed layer's device pool (kv_resident) is one that every sequence shares, each with a
+    // residency table of its own (ops::kv_stream_shared_map), instead of one a sequence: one
+    // device. Calls of the sequences take one another's slots as they need them.
+    bool kv_resident_shared = false;
     // With kv_resident 0 on one device (--kv-resident auto with device experts): every position's
     // KV stays on the device when, once everything else is allocated, it leaves room for the
     // sequences' snapshots and 320 MiB; else the layers stream, each keeping as many positions'
@@ -208,6 +212,7 @@ struct ExecutorMemory {
     bool streamed_kv            = false;
     // The positions whose blocks a streamed layer's pool holds.
     std::uint32_t kv_pool_positions = 0;
+    bool kv_pool_shared             = false; // one pool that the sequences share
     // With ExecutorOptions::context_capacity: the pages of 64 positions the shared store holds;
     // 0 with a store per sequence.
     std::uint32_t context_pages = 0;

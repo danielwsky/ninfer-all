@@ -387,6 +387,17 @@ FP32 as it loads it, so scores and the selection follow the stored keys. A3B's k
 FP32, 352 MiB in BF16 and 182 MiB in INT8, and a decode step's scoring reads that share of the bytes. Context images carry
 the rows as they are, so their profile name marks the format (`-indexer16`, `-indexer8`).
 
+**Shared streaming pool (`--kv-resident-shared`):** where the sparse-attention KV streams (`--kv-resident N`), each
+layer's device pool of N positions' blocks is one that every sequence shares instead of one per sequence. Each
+sequence keeps its own residency table (block to slot); the slots, their stamps, the clock and the counters are
+shared (`ops::kv_stream_shared_map`), and a slot names its owner and block (`owner * blocks + block`). A resolve that
+takes a slot holding another sequence's block clears that sequence's table entry, so a table never names a slot
+whose bytes are not its block's. The sequences' calls of a layer run in order on its rank's stream, so a sequence's
+attention has read its slots before the next sequence's resolve may take them; each call still claims at most
+`kv_stream_minimum_slots(width)` slots and never one stamped by itself. Resetting a sequence (a new request, a loaded
+image) clears its table and frees only the slots that name it. N must still cover one call's minimum; an idle
+sequence then holds no device pool, and a single busy sequence may keep up to N positions resident.
+
 ### 1.7 MoE (every layer, and the MTP layer)
 
 Qwen3-Next / Qwen3.5-MoE semantics, unchanged (modeling L961-994):
