@@ -374,6 +374,11 @@ while `min(max_context, prompt + output + drafts + 2)` positions fit beside the 
 oldest request waits in the queue otherwise, and idle sequences give their pages back (their state going to the
 context cache first), least recently used first. With 0 (the default) nothing changes.
 
+**Snapshots in host memory (`--host-snapshots`):** a sequence's snapshot (the recurrent state at its prompt's turn
+closure) and hold are `SnapshotBuffer`s in pinned host memory instead of device memory; every copy to and from them
+takes `cudaMemcpyDefault`, so the prompt cut, a read's branches, restore and image saves cross the bus (about 62 MiB a
+snapshot for A3B with MTP, a few milliseconds). Each sequence gives its snapshot and hold's device bytes back.
+
 ### 1.7 MoE (every layer, and the MTP layer)
 
 Qwen3-Next / Qwen3.5-MoE semantics, unchanged (modeling L961-994):

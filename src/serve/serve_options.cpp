@@ -382,6 +382,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                the requests share (default 0: --max-context\n"
            "                                each); a request waits for the pages of its\n"
            "                                prompt and output\n"
+           "  --host-snapshots              Qwen4/Flash-Next: sequence snapshots in pinned\n"
+           "                                host memory (frees device memory per sequence)\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
            "                                checkpoint catalog up to 8 requests, auto past\n"
@@ -903,6 +905,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--kv-page-budget") {
             options.kv_page_budget_mib = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--kv-page-budget"), "kv-page-budget"));
+            continue;
+        }
+        if (arg == "--host-snapshots") {
+            options.host_snapshots = true;
             continue;
         }
         if (arg == "--context-capacity") {

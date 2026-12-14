@@ -618,6 +618,10 @@ struct EngineOptions {
     // queue while they are not free; an idle sequence's cached state gives its pages back to the
     // store when another needs them. Zero gives each sequence max_context positions of its own.
     std::uint32_t context_capacity = 0;
+    // Qwen3.8-Flash-Next only: keep the sequences' snapshots (the recurrent state at a prompt's
+    // turn closure, and the hold) in pinned host memory instead of device memory. Frees about
+    // 120 MiB of device memory a sequence for A3B with MTP; a snapshot or restore crosses the bus.
+    bool host_snapshots = false;
     // Qwen3.8-Flash-Next only: positions of each sparse-attention layer's KV a sequence keeps in
     // device memory. A longer context streams those layers: their KV lives in pinned host memory
     // and the device keeps the blocks the indexer selected most recently, which leaves the rest
