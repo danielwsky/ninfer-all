@@ -114,6 +114,7 @@ struct ServeOptions {
     std::uint32_t context_capacity   = 0; // Flash-Next: --context-capacity
     bool host_snapshots              = false; // Flash-Next: --host-snapshots
     IndexerKeys indexer_keys = IndexerKeys::Fp32; // Flash-Next: --indexer-keys
+    bool kv_resident_shared  = false; // Flash-Next: --kv-resident-shared
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)

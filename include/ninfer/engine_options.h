@@ -637,6 +637,10 @@ struct EngineOptions {
     // and INT8 takes about a quarter (704 MiB at 524,288 positions for A3B become 352 or 182 MiB);
     // the block selection follows the stored keys.
     IndexerKeys indexer_keys = IndexerKeys::Fp32;
+    // Qwen3.8-Flash-Next only, where the KV streams: the device's blocks of each sparse-attention
+    // layer (kv_resident_positions) form one pool that every sequence shares instead of one pool
+    // a sequence, so an idle sequence holds no device memory there and a busy one may use it all.
+    bool kv_resident_shared = false;
     // Qwen3.8-Flash-Next only: positions of each sparse-attention layer's KV a sequence keeps in
     // device memory. A longer context streams those layers: their KV lives in pinned host memory
     // and the device keeps the blocks the indexer selected most recently, which leaves the rest
