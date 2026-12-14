@@ -17,8 +17,9 @@ namespace ninfer::ops {
  * block, every KV head, every plane of the storage -- with the residency map below in device
  * memory at fixed addresses, which captured graphs keep.
  *
- * The host copy is laid out as a resident layer with the identity block table: planes
- * [leading, 64, heads, pages], logical page i at page i, which kv_cache_append writes. The pool's
+ * The host copy is laid out as a resident layer: planes [leading, 64, heads, pages], logical page
+ * i at page block_table[i] of its view (the identity for a sequence's own store; a shared context
+ * store's pages for one of its sequences), which kv_cache_append writes. The pool's
  * planes are [leading, 4, heads, slots] and the map's `table` is its block table: block b lives in
  * slot table[b], or nowhere (-1). sparse_softmax_attention reads the pool through that table.
  *
@@ -80,9 +81,10 @@ void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int3
 [[nodiscard]] bool kv_stream_selective_stage(KvCacheStorage storage, std::int32_t heads,
                                              std::uint32_t history, std::int32_t queries);
 
-// Copy only the 64-position identity-layout pages referenced by a call's selected
-// four-position blocks and incomplete blocks. Both views must have the same geometry
-// and identity table; host KV already includes the current append. Up to 1024 consecutive
+// Copy only the 64-position pages referenced by a call's selected four-position blocks and
+// incomplete blocks, from the host copy's pages through its block table into the staging copy's
+// logical pages (identity layout). The views share one geometry; the host table covers the
+// staging copy's pages. Host KV already includes the current append. Up to 1024 consecutive
 // queries. Unselected pages are unspecified. Capturable. The visited array is aligned device
 // scratch of kv_stream_visited_bytes(pages) bytes, cleared on every call.
 [[nodiscard]] std::size_t kv_stream_visited_bytes(std::int32_t pages);

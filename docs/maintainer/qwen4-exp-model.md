@@ -360,7 +360,19 @@ Consequences:
 24 KiB/token over 12 layers); pooled indexer keys 128 FP32 per 4 tokens (128 B/token/layer, 1.5 KiB/token over 12).
 The executor keeps a sequence's pooled keys in pages of 16 blocks, the 64 positions of a KV page, and every indexer op
 finds block `b` through the page table that addresses the KV (`ops::QsaPooledKeys`: row `table[b / 16] * 16 + b % 16`).
-Each sequence's table is the identity over pages of its own.
+Without `--context-capacity` each sequence's table is the identity over pages of its own.
+
+**Shared context store (`--context-capacity N`):** each QSA layer (and the MTP layer) keeps one store of `N / 64`
+pages plus a spare page for all sequences: the KV in device memory, or in pinned host memory for a streamed layer, and
+the pooled keys on the device. The first sequence's states own it; every sequence has a page table of its own on each
+rank, whose unheld entries name the spare page. `Executor::reserve_context` gives a sequence the pages of its first
+positions (one free run where one fits them, else the largest runs), `release_context` returns them; passes refuse
+positions outside the held pages. Everything that addressed a page by its logical index goes through the sequence's
+table: the attention and MTP views, the prompt staging copy (one copy per run of consecutive physical pages),
+`kv_stream`'s resolve and selective staging, and the context cache's image regions. The engine admits a request only
+while `min(max_context, prompt + output + drafts + 2)` positions fit beside the pages the running sequences hold; the
+oldest request waits in the queue otherwise, and idle sequences give their pages back (their state going to the
+context cache first), least recently used first. With 0 (the default) nothing changes.
 
 ### 1.7 MoE (every layer, and the MTP layer)
 

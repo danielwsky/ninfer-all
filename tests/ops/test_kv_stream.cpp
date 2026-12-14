@@ -1,7 +1,8 @@
 // A streamed sparse-attention layer (kv_stream.h) against the same layer kept resident: one
 // sequence's K and V go through kv_cache_append into a resident identity-layout cache and into the
-// streamed layer's host copy; before every narrow call's attention kv_stream_resolve makes the
-// call's blocks resident in a small device pool, and sparse_softmax_attention over the pool must
+// streamed layer's host copy, whose page table scatters its pages; before every narrow call's
+// attention kv_stream_resolve makes the call's blocks resident in a small device pool, and
+// sparse_softmax_attention over the pool must
 // give the resident attention's output bit for bit, since only the addresses differ. After every
 // call the map must be consistent (each slot names the block whose table entry names it) and every
 // resident block's bytes must equal the host copy's in every plane: no slot is ever stale.
@@ -83,7 +84,11 @@ struct Layer {
     std::vector<PlaneSpec> specs;
     std::vector<std::unique_ptr<GuardedDeviceBuffer>> resident, pool;
     std::vector<std::unique_ptr<PinnedHostBuffer>> host;
-    DeviceBuffer identity, map_memory;
+    // The host copy goes through a page table that reverses its pages after an unused first one
+    // (`host_pages`), as a shared context store's would scatter them.
+    DeviceBuffer identity, host_table_memory, map_memory;
+    std::vector<std::int32_t> host_table;
+    int host_pages = 0;
     ops::KvStreamMap map;
     PagedKVLayerView resident_view{}, host_view{}, pool_view{};
 
@@ -94,15 +99,19 @@ struct Layer {
             const std::size_t page_bytes = row_bytes(plane) * kPage * heads;
             resident.push_back(std::make_unique<GuardedDeviceBuffer>(page_bytes * pages));
             resident.back()->fill(0);
-            host.push_back(std::make_unique<PinnedHostBuffer>(page_bytes * pages));
-            std::memset(host.back()->data(), 0, page_bytes * pages);
+            host.push_back(std::make_unique<PinnedHostBuffer>(page_bytes * (pages + 1)));
+            std::memset(host.back()->data(), 0, page_bytes * (pages + 1));
             pool.push_back(
                 std::make_unique<GuardedDeviceBuffer>(row_bytes(plane) * kBlock * heads * slots));
             pool.back()->fill(0);
         }
         std::vector<std::int32_t> table(static_cast<std::size_t>(pages));
         std::iota(table.begin(), table.end(), 0);
-        identity = to_device(table);
+        identity   = to_device(table);
+        host_pages = pages + 1;
+        host_table.resize(static_cast<std::size_t>(pages));
+        for (int page = 0; page < pages; ++page) { host_table[std::size_t(page)] = pages - page; }
+        host_table_memory = to_device(host_table);
         map_memory = DeviceBuffer(ops::kv_stream_map_bytes(blocks, slots));
         map        = ops::kv_stream_map(map_memory.p, blocks, slots);
         ops::kv_stream_reset(map, nullptr);
@@ -130,8 +139,8 @@ struct Layer {
         const Tensor identity_table(identity.p, DType::I32, {pages});
         resident_view = view([&](std::size_t i) { return resident[i]->data(); }, kPage, pages,
                              identity_table);
-        host_view     = view([&](std::size_t i) { return host[i]->data(); }, kPage, pages,
-                             identity_table);
+        host_view     = view([&](std::size_t i) { return host[i]->data(); }, kPage, host_pages,
+                             Tensor(host_table_memory.p, DType::I32, {pages}));
         pool_view     = view([&](std::size_t i) { return pool[i]->data(); }, kBlock, slots,
                              Tensor(map.table, DType::I32, {blocks}));
     }
@@ -158,7 +167,8 @@ struct Layer {
                 const auto* h         = static_cast<const std::uint8_t*>(host[i]->data());
                 for (int head = 0; head < heads; ++head) {
                     const std::size_t source =
-                        ((std::size_t(b / 16) * heads + head) * kPage + (b % 16) * kBlock) * row;
+                        ((std::size_t(host_table[std::size_t(b / 16)]) * heads + head) * kPage +
+                         (b % 16) * kBlock) * row;
                     const std::size_t target = (std::size_t(slot) * heads + head) * kBlock * row;
                     if (std::memcmp(h + source, slots_bytes[i].data() + target, kBlock * row) != 0) {
                         std::cerr << label << ": resident block " << b << " (slot " << slot
@@ -406,7 +416,7 @@ int run_selective_stage(KvCacheStorage storage, std::uint32_t seed, int tokens) 
     std::mt19937 random(seed);
     for (std::size_t i = 0; i < layer.host.size(); ++i) {
         auto* bytes = static_cast<std::uint8_t*>(layer.host[i]->data());
-        const std::size_t size = row_bytes(layer.specs[i]) * kPage * layer.heads * layer.pages;
+        const std::size_t size = row_bytes(layer.specs[i]) * kPage * layer.heads * layer.host_pages;
         for (std::size_t b = 0; b < size; ++b) { bytes[b] = static_cast<std::uint8_t>(random()); }
     }
     DeviceBuffer selected_buf(std::size_t(kTop) * tokens * sizeof(std::int32_t));
@@ -462,8 +472,9 @@ int run_selective_stage(KvCacheStorage storage, std::uint32_t seed, int tokens) 
             const auto* host = static_cast<const std::uint8_t*>(layer.host[i]->data());
             for (int page = 0; page < layer.pages; ++page) {
                 const std::size_t base = std::size_t(page) * page_bytes;
+                const std::size_t from = std::size_t(layer.host_table[std::size_t(page)]) * page_bytes;
                 const bool equal = expected.count(page) != 0
-                    ? std::memcmp(staged.data() + base, host + base, page_bytes) == 0
+                    ? std::memcmp(staged.data() + base, host + from, page_bytes) == 0
                     : std::all_of(staged.begin() + base, staged.begin() + base + page_bytes,
                                   [](std::uint8_t byte) { return byte == 0x5a; });
                 if (!equal) {

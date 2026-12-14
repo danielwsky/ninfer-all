@@ -378,6 +378,10 @@ std::string serve_usage_text(const char* argv0) {
            "KV CACHE\n"
            "  --kv-page-budget N            Inkling 2: pool full-attention KV in N MiB\n"
            "                                (quantized KV, default 0: separate caches)\n"
+           "  --context-capacity N          Qwen4/Flash-Next: sparse-attention KV positions\n"
+           "                                the requests share (default 0: --max-context\n"
+           "                                each); a request waits for the pages of its\n"
+           "                                prompt and output\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
            "                                checkpoint catalog up to 8 requests, auto past\n"
@@ -899,6 +903,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--kv-page-budget") {
             options.kv_page_budget_mib = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--kv-page-budget"), "kv-page-budget"));
+            continue;
+        }
+        if (arg == "--context-capacity") {
+            options.context_capacity = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--context-capacity"), "context-capacity"));
             continue;
         }
         if (arg == "--kv-capacity") {
