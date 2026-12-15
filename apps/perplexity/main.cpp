@@ -91,6 +91,7 @@ struct Options {
 #endif
     // --kv-dtype given: without it Inkling 2 scores its MXFP8 default (EngineOptions).
     bool kv_explicit = false;
+    ninfer::IndexerKeys indexer_keys = ninfer::IndexerKeys::Fp32; // Flash-Next: --indexer-keys
     bool quick                          = false;
     bool lm_head_q4                     = false;
     bool lm_head_q6                     = false;
@@ -148,6 +149,7 @@ std::string usage_text() {
            "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
            "                                    (LoopCD scores every token)\n"
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8] "
+           "[--indexer-keys fp32|bf16|int8] "
            "[--output "
            "<directory>]\n"
            "       [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
@@ -266,6 +268,17 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 usage_error("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, fp8, rk8v4, rk4v4, "
                             "rk4v4-e8, "
                             "rk2v4-e8, nvfp4, k8v4, bf16p or mxfp8 (Inkling 2)");
+            }
+        } else if (option == "--indexer-keys") {
+            const std::string_view keys = value("--indexer-keys");
+            if (keys == "fp32") {
+                out.indexer_keys = ninfer::IndexerKeys::Fp32;
+            } else if (keys == "bf16") {
+                out.indexer_keys = ninfer::IndexerKeys::Bf16;
+            } else if (keys == "int8") {
+                out.indexer_keys = ninfer::IndexerKeys::Int8;
+            } else {
+                usage_error("--indexer-keys must be fp32, bf16 or int8");
             }
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
@@ -536,6 +549,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.ngram_table                   = options.ngram_table;
     engine_options.kv_resident_positions         = options.kv_resident;
     engine_options.max_context      = options.context;
+    engine_options.indexer_keys     = options.indexer_keys;
     engine_options.kv_cache         = options.kv;
     engine_options.kv_cache_automatic = !options.kv_explicit;
     engine_options.loop_kv          = options.loop_kv;
@@ -747,6 +761,9 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"prefill_chunk_tokens", 1024},
           {"score_tile_tokens", 1024},
           {"kv_dtype", kv_name(kv)},
+          {"indexer_keys", options.indexer_keys == ninfer::IndexerKeys::Bf16   ? "bf16"
+                           : options.indexer_keys == ninfer::IndexerKeys::Int8 ? "int8"
+                                                                               : "fp32"},
           {"loop_kv", ninfer::product::loop_kv_name(options.loop_kv)},
           {"loop_adapter", options.loop_depth.adapter.empty()
                                ? nlohmann::json(nullptr)

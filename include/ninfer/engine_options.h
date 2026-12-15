@@ -555,6 +555,14 @@ struct NgramTableOptions {
     bool disabled = false;
 };
 
+// The format of Qwen3.8-Flash-Next's indexer pooled keys (--indexer-keys): FP32 (512 bytes a
+// block), BF16 (256) or INT8 with an FP32 scale a key (132).
+enum class IndexerKeys : std::uint8_t {
+    Fp32,
+    Bf16,
+    Int8,
+};
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
@@ -615,6 +623,10 @@ struct EngineOptions {
     NgramTableOptions ngram_table;
     // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
     std::uint32_t kv_page_budget_mib = 0;
+    // Qwen3.8-Flash-Next only: the indexer's pooled keys' format. BF16 halves their device memory
+    // and INT8 takes about a quarter (704 MiB at 524,288 positions for A3B become 352 or 182 MiB);
+    // the block selection follows the stored keys.
+    IndexerKeys indexer_keys = IndexerKeys::Fp32;
     // Qwen3.8-Flash-Next only: positions of each sparse-attention layer's KV a sequence keeps in
     // device memory. A longer context streams those layers: their KV lives in pinned host memory
     // and the device keeps the blocks the indexer selected most recently, which leaves the rest
